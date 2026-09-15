@@ -20,12 +20,15 @@ con <- connect_inbo_dbase("S0008_00_Meetnetten")
 ```
 
 Het doel is om een overzicht te krijgen van combinaties van tellers en meetnetlocaties, als hoofdteller of als reserveteller.
-We willen een update krijgen van nieuwee combinaties ten opzichte van de vorige versie.
-Daarbij willen we onderscheiden of het om een nieuwee teller gaat, of een nieuwee meetnetlocatie waar een bestaande teller heeft geclaimd.
+We willen een update krijgen van nieuwe combinaties ten opzichte van de vorige versie.
+Daarbij willen we onderscheiden of het om een nieuwe teller gaat, of een nieuwe meetnetlocatie waar een bestaande teller heeft geclaimd.
 
 We gebruiken volgende data uit de meetnetten.be databank:
 
-+ Een overzicht van de tellers die een locatie geclaimd hebben. Het veld 'update' geeft datum weer van de laatste wijziging aan een locatie. Een wijziging kan zijn dat er een nieuwee teller zich heeft aangemeld, maar het kan ook om een andere wijziging aan een locatie gaan. Via dit veld kunnen we dus potentieel nieuwee hoofdtellers voor een locatie selecteren.
++ Een overzicht van de tellers die een locatie geclaimd hebben.
+Het veld 'update' geeft datum weer van de laatste wijziging aan een locatie.
+Een wijziging kan zijn dat er een nieuwe teller zich heeft aangemeld, maar het kan ook om een andere wijziging aan een locatie gaan.
+Via dit veld kunnen we dus potentieel nieuwe hoofdtellers voor een locatie selecteren.
 
 ```{r}
 query_locatie_users <- "
@@ -69,104 +72,104 @@ select pg.name as soortgroep
 meetnetten_users <- dbGetQuery(con, query_users)
 ```
 
-+ De lijst met reservetellers zit nog niet in de datawarehouse. We gebruiken een export uit de productiedatabank. Via het veld 'update' kunnen we Nieuwe_tellere reservetellers t.o.v. de datum van de vorige versie selecteren. Een reserveteller voor een locatie kan mogelijks wel als hoofdteller voor diezelfde locatie in een vorige versie van het overzicht zitten. 
++ De lijst met reservetellers.
+Via het veld 'update' kunnen we nieuwe reservetellers t.o.v. de datum van de vorige versie selecteren.
+Een reserveteller voor een locatie kan mogelijks wel als hoofdteller voor diezelfde locatie in een vorige versie van het overzicht zitten. 
 
 ```{r}
-# temp solution
-locatie_users_reserve_orig <- read_csv("../raw/20260714_locatie_users_reserve.csv")
-
-locatie_users_reserve_old <- read_csv("../raw/20260604_locatie_users_reserve.csv")
+query_locatie_users_reserve <- "
+select PG.name as soortgroep
+, P.Name as meetnet
+, l.name as locatie
+, pb.user_id
+, pl.is_sample
+, pl.is_active
+, u.first_name
+, u.last_name
+, u.email
+, u.is_staff
+, pb.interested
+, pb.updated
+from staging_Meetnetten.projects_projectlocation pl
+left outer join staging_Meetnetten.Projects_project P on P.ID = pl.project_ID
+left join staging_Meetnetten.projects_projectgroup PG on PG.id = P.group_id
+left outer join staging_Meetnetten.locations_location l on l.id = pl.location_id
+left outer join staging_Meetnetten.projects_backupuser pb on pb.projectlocation_id = pl.id
+inner join staging_Meetnetten.accounts_user u on u.id = pb.user_id
+"
+locatie_users_reserve <- dbGetQuery(con, query_locatie_users_reserve)
 ```
 
-```{r}
-last_version <- read_csv2("../processed/meetnettellers_versie2026-06-01.csv")
-
-locatie_users_old <- read_vc(root = "../raw", file = "locatie_users")
-
-versie_hoofdteller_old <- as.Date("2026-05-20")
-versie_reserveteller_old <- as.Date("2026-06-05")
-```
-
-Nieuwe reservetellers voor een locatie
+We maken dan een lijst van alle registraties van tellers (als hoofdteller of reserveteller) voor een actieve locatie van een actief meetnet.
 
 ```{r}
-
-locatie_users_reserve_new <- locatie_users_reserve_orig %>%
-  mutate(updated = as.Date(updated)) %>%
-  filter(interested) %>%
-  filter(is_active) %>%
-  filter(meetnet != "Algemene Vlindermonitoring") %>%
-  filter(!meetnet %in% c("Otter", "Hoogveenglanslibel", "Platte schijfhoorn",
-                         "Vliegend hert - inhaalslag (afgerond)",
-                         "Zeggekorfslak - inhaalslag (afgerond)",
-                         "Vroege glazenmaker")) %>%
-  filter(updated > versie_reserveteller_old) 
-
-check_bestaand <- locatie_users_reserve_new %>%
-  semi_join(locatie_users_old, by = c("first_name", "last_name",  "locatie", "meetnet")) 
-```
-
-Nieuwe hoofdtellers voor een locatie
-
-```{r}
-locatie_users_new <- locatie_users %>%
-  mutate(updated = as.Date(updated)) %>%
-  anti_join(locatie_users_old, by = c("first_name", "last_name", "meetnet", "locatie")) %>%
-  filter(updated > versie_hoofdteller_old)
-
-check_bestaand <- locatie_users_new %>%
-  semi_join(locatie_users_reserve_old %>%
-              filter(interested),
-            by = c("first_name", "last_name", "meetnet", "locatie"))
-
-locatie_users_new <- locatie_users_new %>%
-  anti_join(locatie_users_reserve_old %>%
-              filter(interested),
-            by = c("first_name", "last_name", "meetnet", "locatie"))
-```
-
-Nieuwe registraties
-
-```{r}
-registrations_new <- locatie_users_reserve_new %>%
-  bind_rows(locatie_users_new) %>%
-  select(Datum_update = updated, Voornaam = first_name, Achternaam = last_name, Mailadres = email, meetnet, locatie) %>%
-  unique() %>%
-  arrange(Datum_update)
-
-tellers_new <- registrations_new %>%
-  anti_join(last_version, by = c("Voornaam", "Achternaam")) %>%
-  distinct(Voornaam, Achternaam) %>%
-  mutate(Nieuwe_teller = "Ja")
-
-registrations_new <- registrations_new %>%
-  left_join(tellers_new, by = c("Voornaam", "Achternaam")) %>%
-  mutate(Nieuwe_teller = ifelse(is.na(Nieuwe_teller), "Nee", Nieuwe_teller))
-```
-
-
-```{r}
-
 users_distinct <- meetnetten_users %>%
   distinct(first_name, last_name, adres, postcode, gemeente, email)
 
+meetnetten_inactive <- c("Otter", "Hoogveenglanslibel", "Platte schijfhoorn",
+                         "Vliegend hert - inhaalslag (afgerond)",
+                         "Zeggekorfslak - inhaalslag (afgerond)",
+                         "Vroege glazenmaker")
+
 locatie_users_all <- locatie_users %>%
-  bind_rows(locatie_users_reserve_orig %>%
+  bind_rows(locatie_users_reserve %>%
               filter(interested)) %>%
   filter(is_active) %>%
   filter(meetnet != "Algemene Vlindermonitoring") %>%
-  filter(!meetnet %in% c("Otter", "Hoogveenglanslibel", "Platte schijfhoorn",
-                         "Vliegend hert - inhaalslag (afgerond)",
-                         "Zeggekorfslak - inhaalslag (afgerond)",
-                         "Vroege glazenmaker"))
+  filter(!meetnet %in% meetnetten_inactive)  %>%
+  filter(!str_trim(first_name) %in% c("", "Beheerder", "Admin")) %>%
+  mutate(updated = as.Date(updated)) %>%
+  unique()
+```
+
+Door de lijst met registraties te vergelijken met een vorige versie, identificeren we de nieuwe of gewijzigde registraties.
+Een gewijzigde registratie komt voor wanneer de locatienaam of de gegevens van de teller (bv. emailadres) gewijzigd worden.
+We duiden ook aan of het om een nieuwe teller gaat (deze heeft dan nog geen monitoringattest ontvangen) of een bestaande teller die zich heeft geregistreerd voor een bijkomende locatie. 
+
+```{r}
+versie_old <- "2026-07-11"
 
 registrations_all <- locatie_users_all %>%
-  select(Voornaam = first_name, Achternaam = last_name, Mailadres = email, meetnet, locatie, updated) %>%
+  select(user_id, Voornaam = first_name, Achternaam = last_name, Mailadres = email, meetnet, locatie, updated) %>%
   unique() %>%
-  mutate(updated = as.Date(updated)) %>%
-  arrange(Voornaam, Achternaam, meetnet, locatie) %>%
-  filter(Voornaam != "")
+  arrange(Voornaam, Achternaam, meetnet, locatie)
 
+registrations_all_old <- read_csv2(str_c("../processed/meetnetten_registraties_all_", versie_old, ".csv"))
+
+registrations_new <- registrations_all %>%
+  anti_join(registrations_all_old, by = c("Voornaam", "Achternaam", "meetnet","locatie")) %>%
+  filter(user_id != 2)
+
+tellers_new <- registrations_new %>%
+  anti_join(registrations_all_old, by = c("Voornaam", "Achternaam", "Mailadres")) %>%
+  distinct(Voornaam, Achternaam) %>%
+  mutate(nieuwe_teller = "Ja")
+
+locatie_new <- registrations_new %>%
+  anti_join(registrations_all_old, by = c("meetnet", "locatie")) %>%
+  distinct(meetnet, locatie) %>%
+  mutate(nieuwe_locatie = "Ja")
+
+registrations_new <- registrations_new %>%
+  left_join(tellers_new, by = c("Voornaam", "Achternaam")) %>%
+  left_join(locatie_new, by = c("meetnet", "locatie")) %>%
+  mutate(nieuwe_teller = ifelse(is.na(nieuwe_teller), "Nee", nieuwe_teller),
+         nieuwe_locatie = ifelse(is.na(nieuwe_locatie), "Nee", nieuwe_locatie),
+         nieuwe_registratie = ifelse(updated > as.Date(versie_old), "Ja", "Nee"),
+         teller_info = ifelse(nieuwe_registratie == "Ja",
+                              ifelse(nieuwe_teller == "Ja", "Nieuwe teller", "Bestaande teller"),
+                              ifelse(nieuwe_teller == "Ja", "Gegevens teller gewijzigd", "Bestaande teller")),
+         locatie_info = ifelse(nieuwe_registratie == "Ja",
+                              ifelse(nieuwe_locatie == "Ja", "Nieuwe locatie", "Bestaande locatie"),
+                              ifelse(nieuwe_locatie == "Ja", "Naam locatie gewijzigd", "Bestaande locatie"))) %>%
+  select(-nieuwe_teller, -nieuwe_locatie) %>%
+  arrange(updated)
+```
+
+Ten slotte maken we voor alle tellers met een nieuwe of gewijzigde registratie een overzicht van alle meetnetlocaties waarvoor ze zich hebben geregistreerd.
+Deze info moet dan op het monitoringattest van de teller komen.
+
+```{r}
 overzicht_users_all <- locatie_users_all %>%
   group_by(first_name, last_name, email, meetnet) %>%
   summarise(locaties = str_c(unique(locatie), collapse = ", ")) %>%
@@ -182,7 +185,7 @@ overzicht_users_all <- locatie_users_all %>%
 
 overzicht_users_new <- overzicht_users_all %>%
   inner_join(registrations_new %>%
-               distinct(Voornaam, Achternaam, Nieuwe_teller),
+               distinct(Voornaam, Achternaam, teller_info, nieuwe_registratie),
              by = c("Voornaam", "Achternaam"))
 
 versie_update <- registrations_all %>%
@@ -190,13 +193,14 @@ versie_update <- registrations_all %>%
   slice_max(order_by = updated, n = 1, with_ties = FALSE)
 ```
 
+
 ```{r}
 
 registrations_new %>%
   write_excel_csv2(str_c("../processed/meetnetten_registraties_update_", as.Date(versie_update$updated), ".csv"))
 
 overzicht_users_new %>%
-  write_excel_csv2(str_c("../processed/meetnetten_tellers_update_", as.Date(versie_update$updated), ".csv"))
+  write_excel_csv2(str_c("../processed/meetnetten_tellers_update_", as.Date(versie_update$updated), ".csv"), na = "")
 
 registrations_all %>%
   write_excel_csv2(str_c("../processed/meetnetten_registraties_all_", as.Date(versie_update$updated), ".csv"))
