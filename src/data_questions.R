@@ -1720,12 +1720,25 @@ locaties_soorten <- locaties$main_locations %>%
 locaties_soorten_punten <- locaties_soorten %>%
   filter(st_geometry_type(geom) == "POINT")
 
-percelen_overheid <- 
+path <- "G:/Mijn Drive/Soorten_TW/BeheerMeetnetlocaties/Metadata/Percelen_Vlaamse_en_lokale_overheidsinstanties_20251022_Shapefile/Shapefile"
 
-anb_gebied <- st_read("gis/anb/anb_patrimonium_2021-02.shp")
+percelen_overheid  <- st_read(file.path(path, "percvlo.shp"))
+
+unique(percelen_overheid$SYMBEST)
+
+percelen_overheid_select <- percelen_overheid %>%
+  filter(SYMBEST %in% c("recreatie", "overig groen", "landbouw", "bos", "natuur en reservaat"))
+
+anb_gebied <- st_read("gis/anb/am_patdat_lb72.gpkg")
 
 natuurgebied <- st_read("gis/enr/enr_percelen_2016-02-09.shp") %>%
   select(reservaat = Reservaat, beheerder = Beheerder)
+
+percelen_overheid_aggr <- percelen_overheid_select %>%
+  rename(bestemming = SYMBEST, beheerder_overheid = NAAMBEH) %>%
+  group_by(bestemming, beheerder_overheid) %>%
+  summarise(n_pol = n()) %>%
+  ungroup()
 
 natuurgebied_aggr <- natuurgebied %>%
   group_by(reservaat, beheerder) %>%
@@ -1733,8 +1746,8 @@ natuurgebied_aggr <- natuurgebied %>%
   ungroup()
 
 anb_gebied_aggr <- anb_gebied %>%
-  select(domein_id = DomeinID) %>%
-  group_by(domein_id) %>%
+  select(domein_id = id, domeinnaam) %>%
+  group_by(domein_id, domeinnaam) %>%
   summarise(n_pol = n()) %>%
   ungroup() %>%
   st_transform(31370)
@@ -1744,9 +1757,11 @@ locaties_soorten_punten <- locaties_soorten %>%
   st_buffer(100) %>%
   st_join(natuurgebied_aggr) %>%
   st_join(anb_gebied_aggr) %>%
-  st_join(percelen_overheid) %>%
-  mutate(prive = is.na(domein_id) & is.na(reservaat) & is.na(capakey)) %>%
-  st_drop_geometry() %>%
+  st_join(percelen_overheid_aggr) %>%
+  mutate(prive = is.na(domein_id) & is.na(reservaat) & is.na(bestemming)) %>%
+  st_drop_geometry()
+
+locaties_punten_prive <- locaties_soorten_punten %>%
   distinct(species_group, scheme, location, prive)
   
 locaties_soorten_pol <- locaties_soorten %>%
@@ -1773,8 +1788,8 @@ locaties_soorten_pol_anb <- locaties_soorten_pol %>%
   ungroup()
 
 locaties_soorten_pol_openbaar <- locaties_soorten_pol %>%
-  st_intersection(percelen_overheid) %>%
-  filter(!is.na(capakey)) %>%
+  st_intersection(percelen_overheid_aggr) %>%
+  filter(!is.na(bestemming)) %>%
   mutate(area_pol = round(drop_units(st_area(geom)))) %>%
   st_drop_geometry() %>%
   group_by(scheme, location) %>%
@@ -1793,9 +1808,24 @@ locaties_soorten_pol_prive <- locaties_soorten_pol %>%
     prop_prive2 = round((area_pol - area_openbaar) / area_pol * 100),
     prive = pmin(prop_prive, prop_prive2) > 85)
   
+locaties_prive <- locaties_punten_prive %>%
+  mutate(prop_prive = 100,
+         geometrie_locatie = "punt") %>%
+  bind_rows(locaties_soorten_pol_prive %>%
+              mutate(prop_prive = pmax(prop_prive, prop_prive2),
+                     geometrie_locatie = "polygoon")) %>%
+  mutate(prive = ifelse(scheme == "Rivierrombout", FALSE, prive))
 
-locaties_prive <- locaties_soorten_punten %>%
-  bind_rows(locaties_soorten_pol_prive)
+check <- locaties_prive %>%
+  group_by(scheme, location) %>%
+  filter(n() > 1)
+
+meetnetlocaties_prive <- locaties_prive %>%
+  filter(prive) %>%
+  select(species_group, scheme, location, geometrie_locatie, prop_prive)
+
+meetnetlocaties_prive |>
+  write_excel_csv2("output/privelocaties.csv")
 
 overzicht_prive <- locaties_prive %>%
   group_by(prive) %>%
@@ -1807,6 +1837,16 @@ overzicht_soortgroep_prive <- locaties_prive %>%
   mutate(n_locaties = n()) %>%
   ungroup() %>%
   group_by(species_group, prive, n_locaties) %>%
+  summarise(n_prive = n()) %>%
+  ungroup() %>%
+  filter(prive) %>%
+  mutate(prop_prive = round(n_prive/n_locaties, 2))
+
+overzicht_meetnet_prive <- locaties_prive %>%
+  group_by(species_group, scheme) %>%
+  mutate(n_locaties = n()) %>%
+  ungroup() %>%
+  group_by(species_group, scheme, prive, n_locaties) %>%
   summarise(n_prive = n()) %>%
   ungroup() %>%
   filter(prive) %>%
