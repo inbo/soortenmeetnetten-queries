@@ -1,0 +1,440 @@
+---
+title: "Tijdsinzet vrijwilligers soortenmeetnetten"
+format: 
+  html:
+    embed-resources: true
+editor: source
+author: "Toon Westra"
+toc: true
+number-sections: true
+code-fold: true
+lang: nl
+execute:
+  echo: false
+  warning: false
+---
+
+```{r}
+#|label: "setup"  
+#|include: false
+
+library(tidyverse)
+library(INBOtheme)
+library(sf)
+library(leaflet)
+library(DT)
+library(units)
+library(readxl)
+library(n2khab)
+library(plotly)
+library(kableExtra)
+conflicted::conflicts_prefer(dplyr::filter)
+
+source("../../soortenmeetnetten-analysis/source/functions_smp.r")
+```
+
+# Data
+
+```{r}
+bezoeken <- get_visits_smp() %>%
+  filter(validatie != -1)
+
+versie <- (bezoeken %>%
+  filter(updated == max(updated)))$updated
+
+tellers <- get_observers_smp() 
+
+users <- read_vc(root = "../raw",
+                 file = "meetnetten_users")
+
+```
+
+We maken gebruik gegevens die werden ingevoerd in meetnetten.be t.e.m. `r versie`.
+
+# Onderscheid vrijwilligers en professionele tellers
+
+We hebben volgende info om onderscheid te maken tussen vrijwilligers en professionele tellers:
+
+- role:
+  - 10: gewone gebruiker
+  - 20: meetnetcoördinator
+  - 99: meetnetbeheerder
+- emailadres:
+  - mogelijks professionele teller als emailadres eindigt op @inbo.be of @natuurpunt.be
+  - professionele ABV-tellers hebben "abv" in hun emailadres (?)
+
+We veronderstellen professionele tellers indien:
+
+- Natuurpunt emailadres en meetnetcoördinator of meetnetbeheerder
+- INBO-ABV emailadres
+- Jeroen en Loïc voor heikikker en poelkikker
+
+```{r}
+tellers_prof <- users %>%
+  distinct(role, first_name, last_name, email, meetnet) %>%
+  mutate(naam_teller = str_c(first_name, " ", last_name),
+         np = str_detect(email, "natuurpunt"),
+         inbo = str_detect(email, "inbo"),
+         prof_inbo = naam_teller %in% c("Jeroen Speybroeck", "Loïc van Doorn") &
+                     meetnet %in% c("Heikikker", "Poelkikker"),
+         prof_abv = str_detect(email, "abv"),
+         prof_inbo = prof_inbo | prof_abv,
+         prof_np = np & role %in% c(20, 99),
+         prof = prof_np | prof_inbo) %>%
+  filter(prof_inbo | prof_np)
+
+
+tellers_prof %>%
+  select(naam_teller, email, meetnet, role, prof_inbo, prof_np) %>%
+  arrange(naam_teller) %>%
+  datatable(rownames = FALSE,
+            filter = "top")
+```
+
+# Tijdsinzet per protocol
+
+Per bezoek kan begin- en eindtijdstip worden ingevoerd. Maar eindtijdstip wordt vaak ingevoerd Indien eindtijdstip wordt ingevoerd berekenen we de duur van het bezoek in uren.
+
+Soms worden er echter duidelijke fouten gemaakt bij het invoeren van het eindtijdstip (en/of einddatum). We beschouwen een tijdsduur tussen 0.1 uur en 7 uur als plausibel.
+
+We berekenen:
+
+- gemiddelde tijdsduur per protocol (enkel op basis van bezoeken met plausibele tijdsduur)
+- totaal aantal bezoeken per protocol
+- totaal aantal bezoeken per protocol met plausibele tijdsduur
+
+We beschouwen de berekende gemiddelde tijdsduur per protocol als voldoende representatief als:
+
+- er minstens 20 bezoeken zijn waarvoor tijdsduur is ingevoerd OF
+- er in minstens 20% van de bezoeken een tijdsduur is ingevoerd
+
+```{r}
+tellers_visit <- tellers %>%
+  distinct(visit_id, naam_teller, type_teller)
+
+tijdsinzet_telling <- bezoeken %>%
+  mutate(soortgroep = ifelse(str_detect(meetnet, "kever|kniptor|Vliegend"), "kevers",
+                             ifelse(str_detect(meetnet, "spin"), "spinnen",
+                                    ifelse(str_detect(meetnet, "Schavertje|sprinkhaan"), "sprinkhanen_krekels", soortgroep)))) %>%
+  left_join(tellers_visit, by = "visit_id") %>% 
+  left_join(tellers_prof %>%
+              select(naam_teller, meetnet, prof),
+            by = c("naam_teller", "meetnet")) %>%
+  filter(year(datum) >= 2016) %>%
+  filter(year(datum) <= 2025) %>%
+  mutate(protocol = str_remove(protocol, fixed(" (v1)")),
+         protocol = str_trim(protocol),
+         prof = ifelse(is.na(prof), FALSE, prof)) %>%
+  distinct(soortgroep, meetnet, protocol, visit_id, naam_teller, type_teller, prof, created, start_time, datum,  end_time, end_date, jaardoel) %>%
+  mutate(start = ymd_hms(str_c(datum, " ", start_time)),
+         end = ymd_hms(str_c(end_date, " ", end_time)),
+         hours_calc = difftime(end, start, units = "hours"),
+         tijdsinzet_in_uren = as.numeric(hours_calc))
+
+n_bezoeken_protocol <- tijdsinzet_telling %>%
+  mutate(vitit_id_teller = str_c(visit_id, naam_teller)) %>%
+  group_by(protocol) %>%
+  summarise(n_bezoeken = n_distinct(visit_id),
+            n_peroonsbezoeken = n_distinct(vitit_id_teller)) %>%
+  ungroup() 
+  
+tijdsinzet_protocol <- tijdsinzet_telling %>%
+  distinct(protocol, visit_id, tijdsinzet_in_uren) %>%
+  filter(between(tijdsinzet_in_uren, 0.1, 7)) %>%
+  group_by(protocol) %>%
+  summarise(n_bezoeken_tijdsinzet = n_distinct(visit_id),
+            tijdsinzet_gemiddeld_uren = round(mean(tijdsinzet_in_uren), 3)) %>%
+  ungroup()
+
+tijdsinzet_gemiddeld <- tijdsinzet_telling %>%
+  distinct(protocol, visit_id, tijdsinzet_in_uren) %>%
+  filter(between(tijdsinzet_in_uren, 0.1, 7)) %>%
+  summarise(mean_tijdsinzet = mean(tijdsinzet_in_uren))
+
+tijdsinzet_protocol <- n_bezoeken_protocol %>%
+  left_join(tijdsinzet_protocol, by = c("protocol")) %>%
+  mutate(n_bezoeken_tijdsinzet = ifelse(is.na(n_bezoeken_tijdsinzet), 0, n_bezoeken_tijdsinzet),
+         prop_invoer_tijdsinzet = round(n_bezoeken_tijdsinzet / n_bezoeken, 3),
+         representatief = prop_invoer_tijdsinzet > 0.2 | n_bezoeken_tijdsinzet >= 20,
+         tijdsinzet_default = tijdsinzet_gemiddeld$mean_tijdsinzet,
+         totaal_uren = round(ifelse(representatief, tijdsinzet_gemiddeld_uren, tijdsinzet_default) * n_bezoeken))
+```
+
+Als de berekende gemiddelde tijdsduur per protocol niet representatief is, dan gebruiken we de gemiddelde tijdsduur (`r tijdsinzet_gemiddeld$mean_tijdsinzet` uur) over alle meetnetbezoeken als default tijdsduur.
+
+```{r}
+tijdsinzet_protocol %>%
+  select(protocol, n_bezoeken_tijdsinzet, prop_invoer_tijdsinzet, tijdsinzet_gemiddeld_uren, representatief) %>%
+  datatable(rownames = FALSE,
+            filter = "top")
+```
+
+# Totale tijdsinzet
+
+```{r}
+
+tijdsinzet_telling_uur <- tijdsinzet_telling %>%
+  filter(!meetnet %in% "Algemene Vlindermonitoring") %>%
+    left_join(tijdsinzet_protocol %>%
+              select(protocol, tijdsinzet_gemiddeld_uren, representatief, tijdsinzet_default),
+            by = "protocol") %>%
+    mutate(tijdsinzet = ifelse(representatief, tijdsinzet_gemiddeld_uren, tijdsinzet_default)) %>%
+  mutate(jaar = year(datum),
+         maand = month(datum, label = TRUE))
+
+```
+
+Per bezoek berekenen we de tijdsinzet als product van:
+
+- de bezoekduur
+- het aantal geregistreerde tellers per bezoek
+
+## Tijdsinzet per jaar
+
+```{r}
+#| label: fig-tijdsinzet-jaar
+#| fig-cap: "Totale tijdsinzet per jaar door vrijwilligers en prof. tellers"
+
+tijdsinzet_jaar <- tijdsinzet_telling_uur %>%
+  group_by(prof, jaar) %>%
+  summarise(tijdsinzet_uren = sum(tijdsinzet)) %>%
+  ungroup()
+
+tijdsinzet_jaar %>% 
+  mutate(type_teller = ifelse(prof, "Professionele teller", "Vrijwilliger")) %>%
+  ggplot(aes(x = jaar, y = tijdsinzet_uren, colour = type_teller, group = type_teller)) +
+  geom_point() +
+  geom_line() +
+  scale_x_continuous(breaks = c(2016, 2018, 2020, 2022, 2024))
+  
+```
+Onderstaande grafiek geeft ter vergelijking de totale bezoeksduur per jaar weer.
+Daar houden we dus geen rekening met het aantal tellers per bezoek.
+
+```{r}
+#| label: fig-bezoeksduur
+#| fig-cap: "Totale bezoeksduur door vrijwilligers en prof. tellers"
+
+bezoekduur_jaar <- tijdsinzet_telling_uur %>%
+  distinct(prof, visit_id, jaar, tijdsinzet) %>%
+  group_by(prof, jaar) %>%
+  summarise(bezoekduur_uren = sum(tijdsinzet)) %>%
+  ungroup()
+
+bezoekduur_jaar %>% 
+  mutate(type_teller = ifelse(prof, "Professionele teller", "Vrijwilliger")) %>%
+  ggplot(aes(x = jaar, y = bezoekduur_uren, colour = type_teller, group = type_teller)) +
+  geom_point() +
+  geom_line() +
+  scale_x_continuous(breaks = c(2016, 2018, 2020, 2022, 2024))
+  
+```
+Het gemiddeld aantal tellers per bezoek verschilt sterk per soortgroep (@tbl-n-tellers).
+
+```{r}
+#| label: tbl-n-tellers
+#| tbl-cap: "Gemiddeld en maximum aantal tellers per bezoek"
+
+tijdsinzet_telling_uur %>%
+  filter(jaar != 2021) %>%
+  group_by(soortgroep, visit_id) %>%
+  summarise(n_tellers = n_distinct(naam_teller)) %>%
+  ungroup() %>%
+  group_by(soortgroep) %>%
+  summarise(mean_n_teller = round(mean(n_tellers), 2),
+            max_n_teller = max(n_tellers)) %>%
+  kable() %>%
+  kable_styling()
+
+```
+
+## Per soortgroep en per jaar
+
+```{r}
+#| label: fig-tijdsinzet-soortgroep-jaar
+#| fig-cap: "Totale tijdsinzet per soorgroep per jaar door vrijwilligers en prof. tellers"
+#| fig-height: 10
+
+tijdsinzet_soortgroep_jaar <- tijdsinzet_telling_uur %>%
+  group_by(soortgroep, prof, jaar) %>%
+  summarise(tijdsinzet_uren = sum(tijdsinzet)) %>%
+  ungroup()
+
+tijdsinzet_soortgroep_jaar %>%
+  mutate(type_teller = ifelse(prof, "Professionele teller", "Vrijwilliger")) %>%
+  ggplot(aes(x = jaar, y = tijdsinzet_uren, colour = type_teller, group = type_teller)) +
+  geom_point() +
+  geom_line() +
+  facet_wrap(~soortgroep, scales = "free_y", ncol = 2) +
+  scale_x_continuous(breaks = c(2016, 2020, 2024))
+```
+
+```{r}
+#| label: fig-tijd-soortgroep-jaar
+#| fig-cap: "Vergelijking totale tijdsinzet en bezoekduur per soorgroep per jaar"
+#| fig-height: 10 
+
+tijdsinzet_soortgroep_jaar <- tijdsinzet_telling_uur %>%
+  group_by(soortgroep, jaar) %>%
+  summarise(tijdsinzet_uren = sum(tijdsinzet)) %>%
+  ungroup()
+
+duur_soortgroep_jaar <- tijdsinzet_telling_uur %>%
+  distinct( soortgroep, visit_id, jaar, tijdsinzet) %>%
+  group_by(soortgroep, jaar) %>%
+  summarise(bezoekduur_uren = sum(tijdsinzet)) %>%
+  ungroup() %>%
+  left_join(tijdsinzet_soortgroep_jaar, by = c("soortgroep", "jaar")) %>%
+  pivot_longer(cols = c("bezoekduur_uren", "tijdsinzet_uren"), names_to = "tijdsinschatting", values_to = "uren")
+
+duur_soortgroep_jaar %>%
+  ggplot(aes(x = jaar, y = uren, colour = tijdsinschatting, group = tijdsinschatting)) +
+  geom_point() +
+  geom_line() +
+  facet_wrap(~soortgroep, scales = "free_y", ncol = 2) +
+  scale_x_continuous(breaks = c(2016, 2020, 2024))
+
+
+```
+
+# Verdeling tijdsinzet over jaar
+
+```{r}
+#| label: fig-tijdsinzet-maand
+#| fig-cap: "Gemiddelde totale tijdsinzet per maand voor de periode 2022 - 2025"
+
+tijdsinzet_maand <- tijdsinzet_telling_uur %>%
+  group_by(prof, maand, jaar) %>%
+  summarise(tijdsinzet_uren = sum(tijdsinzet)) %>%
+  ungroup() %>%
+  filter(jaar > 2021) %>%
+  group_by(prof, maand) %>%
+  summarise(tijdsinzet_uren = mean(tijdsinzet_uren)) %>%
+  ungroup()
+
+tijdsinzet_maand %>%
+  mutate(type_teller = ifelse(prof, "Professionele teller", "Vrijwilliger")) %>%
+  ggplot(aes(x = maand, y = tijdsinzet_uren, colour = type_teller, group = type_teller)) +
+  geom_point() +
+  geom_line()
+```
+```{r}
+#| label: fig-bezoekduur-maand
+#| fig-cap: "Gemiddelde totalte bezoekduur per maand voor de periode 2022 - 2025"
+
+bezoekduur_maand <- tijdsinzet_telling_uur %>%
+  distinct(prof, maand, jaar, visit_id, tijdsinzet) %>%
+  group_by(prof, maand, jaar) %>%
+  summarise(bezoekduur_uren = sum(tijdsinzet)) %>%
+  ungroup() %>%
+  filter(jaar > 2021) %>%
+  group_by(prof, maand) %>%
+  summarise(bezoekduur_uren = mean(bezoekduur_uren)) %>%
+  ungroup()
+
+bezoekduur_maand %>%
+  mutate(type_teller = ifelse(prof, "Professionele teller", "Vrijwilliger")) %>%
+  ggplot(aes(x = maand, y = bezoekduur_uren, colour = type_teller, group = type_teller)) +
+  geom_point() +
+  geom_line()
+```
+
+
+```{r}
+#| fig-cap: "Gemiddelde totale tijdsinzet per soortgroep per maand voor de periode 2022 - 2025"
+#| fig-height: 10
+
+tijdsinzet_soortgroep_maand <- tijdsinzet_telling_uur %>%
+  group_by(soortgroep, prof, jaar, maand) %>%
+  summarise(tijdsinzet_uren = sum(tijdsinzet)) %>%
+  ungroup() %>%
+  filter(jaar >= 2020) %>%
+  group_by(soortgroep, prof, maand) %>%
+  summarise(tijdsinzet_uren = mean(tijdsinzet_uren)) %>%
+  ungroup()
+
+tijdsinzet_soortgroep_maand %>%
+  mutate(type_teller = ifelse(prof, "Professionele teller", "Vrijwilliger")) %>%
+  ggplot(aes(x = maand, y = tijdsinzet_uren, colour = prof, group = prof)) +
+  geom_point() +
+  geom_line() +
+  facet_wrap(~soortgroep, scales = "free_y", ncol = 2)
+```
+
+# Begroting tijdsinzet vrijwilligers
+
+## Aantal VTE
+
+Met hoeveel professionele VTE komt de tijdsinzet van vrijwilligers overeen?
+
+Aannames:
+
+- een professionele veldmedewerker kan gedurende 4 u per dag een telling uitvoeren, andere tijd gaat naar verplaatsing of valt buiten een geschikte telmoment (zoals bepaald in protocol)
+
+- 160 projectdagen / VTE
+
+```{r}
+
+teluren_dag <- 4
+dagen_vte <- 160
+
+tijdsinzet_jaar <- tijdsinzet_jaar %>%
+  mutate(vte = tijdsinzet_uren / teluren_dag / dagen_vte)
+
+tijdsinzet_vrijwilligers <- tijdsinzet_jaar %>%
+  filter(jaar > 2021) %>%
+  group_by(prof) %>%
+  summarise(tijdsinzet = round(mean(tijdsinzet_uren)),
+           vte_160 = round(mean(vte), 1)) %>%
+  ungroup() %>%
+  mutate(vte_200 = round(vte_160 / 200 * 160, 1))
+```
+
+
+```{r}
+#| label: tbl-vte-tot
+#| tbl-cap: "Gemiddelde tijdsinzet in uren per jaar en VTE voor de periode 2022 - 2025"
+
+tijdsinzet_vrijwilligers %>%
+  rename("tijdsinzet (uren)" = tijdsinzet) %>%
+  kable(booktabs = TRUE) %>%
+  kable_styling(full_width = FALSE)
+
+```
+
+## Aantal personen
+
+De tijdsinzet is niet evenredig verdeeld over het jaar.
+
+We bepalen het aantal professionele veldmedewerkers dat je nodig hebt per jaar op basis van de tijdsinzet per maand.
+
+Het aantal dagen dat een professionele veldmedewerker tellingen kan uitvoeren hangt af van:
+
+-  het aantal dagen met geschikte weersomstandigheden (zoals bepaald in het telprotocol)
+-  de flexibiliteit van de inzetbaarheid van de veldmedewerkers (enkel weekdagen of ook weekendwerk?)
+
+We gaan uit van 15 à 20 dagen per maand dat een veldwerker tellingen kan uitvoeren en 4 uur per dag dat er geteld kan worden.
+
+```{r}
+
+n_dagen_min <- 15
+n_dagen_max <- 20
+
+personen_maand <- tijdsinzet_maand %>%
+  mutate(max_scenario = ceiling(tijdsinzet_uren / teluren_dag / n_dagen_min),
+         min_scenario = ceiling(tijdsinzet_uren / teluren_dag / n_dagen_max)) %>%
+  pivot_longer(cols = c(min_scenario, max_scenario), names_to = "scenario", values_to = "n_personen")
+
+```
+
+```{r}
+#| label: fig-personen
+#| fig-cap: "Aantal proefessionele veldmedewerkers die nodig zijn om tijdsinzet door vrijwilligers te vervangen"
+
+personen_maand %>%
+  filter(!prof) %>%
+  ggplot(aes(x = maand, y = n_personen, colour = scenario, group = scenario)) +
+  geom_point() +
+  geom_line()
+```
+
